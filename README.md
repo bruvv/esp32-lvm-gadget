@@ -1,69 +1,69 @@
 # esp32-lvm-gadget
 
-用 ESP32-S3 充当 USB Mass Storage gadget，把 usblvm2 的 128 MiB 恶意 PV 镜像喂给目标主机，同时记录主机发出的所有 READ/WRITE，用于判断真机到底卡在 udev 触发、LVM 版本还是 heap 布局。
+Use an ESP32-S3 as a USB Mass Storage gadget to present the 128 MiB malicious PV image from usblvm2 to the target host, while recording every READ/WRITE issued by the host. This helps determine whether the real device is getting stuck at the udev trigger, the LVM version, or the heap layout.
 
-目标板：**Waveshare ESP32-S3-RS485-CAN**（ESP32-S3R8，16MB Flash，8MB OPI PSRAM）。
+Target board: **Waveshare ESP32-S3-RS485-CAN** (ESP32-S3R8, 16MB Flash, 8MB OPI PSRAM).
 
-## 为什么这块板可行
+## Why this board works
 
-- USB-C 是 ESP32-S3 原生 USB（D-/D+ = GPIO19/20），可用于 USB-OTG device 模式。
-- 板载没有 USB-UART 桥，只有一个 USB-C 口，所以设备插到车机时不能用同一口做串口调试 → 遥测走 **Wi-Fi SoftAP + HTTP**。
-- 板载 RS485 用 GPIO17/18/21，CAN 用 GPIO15/16，GPIO1/2 引到 SH1.0 端子；均不与 USB GPIO19/20 冲突。
-- 16MB Flash：固件 + 10.5KB 镜像头随便放，不需要 SD 卡。
+- USB-C uses the ESP32-S3's native USB (D-/D+ = GPIO19/20), and can be used in USB-OTG device mode.
+- The board has no USB-UART bridge and only one USB-C port, so when the device is plugged into the car head unit, that port cannot also be used for serial debugging → telemetry uses **Wi-Fi SoftAP + HTTP**.
+- Onboard RS485 uses GPIO17/18/21, CAN uses GPIO15/16, and GPIO1/2 are routed to an SH1.0 connector; none conflict with USB GPIO19/20.
+- 16MB Flash: plenty of room for the firmware and the 10.5KB image header; no SD card is needed.
 
-## 虚拟磁盘设计
+## Virtual disk design
 
-- 目标容量：262144 × 512 B = **128 MiB**（与 QEMU 测试中的 `/dev/vdb` 完全一致）。
-- 镜像里非零的只有 15 个扇区：LBA 0（v2 payload）、LBA 1（`LABELONE`）、LBA 8..20（MDA header + metadata）。
-- `usb_blob.h` 保存前 21 个扇区（10,752 字节）；读其他 LBA 时填 0。
-- 所有 WRITE(10) 都被接受并记录；LBA 131072（64 MiB）的写入内容会被完整捕获（即 root 脚本写回的 marker）。
-- payload 使用 v2 版本（不依赖 `/tmp`，绝对路径 `dd`），镜像来源：`/tmp/usb_v2.img`（基于 exact 300.12 的 `lvm_e300_adapt1_ROOT.img.gz`）。
+- Target capacity: 262144 × 512 B = **128 MiB** (exactly matching `/dev/vdb` in the QEMU test).
+- Only 15 sectors in the image are nonzero: LBA 0 (v2 payload), LBA 1 (`LABELONE`), and LBA 8..20 (MDA header + metadata).
+- `usb_blob.h` stores the first 21 sectors (10,752 bytes); reads from other LBAs return zeros.
+- All WRITE(10) requests are accepted and recorded; the contents written to LBA 131072 (64 MiB) are captured in full (the marker written back by the root script).
+- The payload uses the v2 version (does not depend on `/tmp`; uses an absolute path for `dd`). Image source: `/tmp/usb_v2.img` (based on `lvm_e300_adapt1_ROOT.img.gz` from exact 300.12).
 
-## Arduino IDE 设置
+## Arduino IDE setup
 
-核心：`esp32 by Espressif Systems` 3.x
+Core: `esp32 by Espressif Systems` 3.x
 
-| 选项 | 值 |
+| Option | Value |
 |---|---|
 | Board | ESP32S3 Dev Module |
 | Flash Size | 16MB (128Mb) |
 | PSRAM | OPI PSRAM |
-| Partition Scheme | 16M Flash (3MB APP/9.9MB FATFS)（任意 16M 方案） |
+| Partition Scheme | 16M Flash (3MB APP/9.9MB FATFS) (any 16M scheme) |
 | USB Mode | **USB-OTG (TinyUSB)** |
 | USB CDC On Boot | **Disabled** |
 | USB MSC On Boot | **Disabled** |
 | USB DFU On Boot | **Disabled** |
 
-注意：不要把 `USB MSC On Boot` 打开——那样核心会在启动时自动创建 FirmwareMSC（固件拖放更新用的 FAT 盘），会和本 sketch 自己的 `USBMSC` 冲突。
+Note: Do not enable `USB MSC On Boot`—the core will automatically create FirmwareMSC at startup (a FAT drive for firmware drag-and-drop updates), which conflicts with this sketch's own `USBMSC`.
 
-## 编译与烧录
+## Build and upload
 
-1. 用 Arduino IDE 打开 `esp32-lvm-gadget.ino`（同目录需有 `usb_blob.h`）。
-2. 板子 Type-C 接 Mac，按设置编译。
-3. 如无法自动进入下载：按住 **BOOT**，点一下 **RESET**，松开 BOOT，再点 Upload。
-   （固件运行后 USB 口处于 OTG 设备模式；下次重新烧录同样用 BOOT+RESET 进 ROM 下载模式。）
+1. Open `esp32-lvm-gadget.ino` in Arduino IDE (`usb_blob.h` must be in the same directory).
+2. Connect the board's Type-C port to the Mac and build using the settings above.
+3. If it does not enter download mode automatically: hold **BOOT**, press and release **RESET**, release BOOT, then click Upload.
+   (When the firmware is running, the USB port is in OTG device mode; to upload again, use BOOT+RESET to enter ROM download mode.)
 
-## 使用
+## Usage
 
-1. 把板子从 Mac 拔下，插到目标主机的 USB-C 口（板子由该口 5V 供电）。
-2. 车机应枚举出一个 128 MiB 的 USB 大容量存储设备。
-3. Mac 连接 Wi-Fi：
-   - SSID：`lvm-gadget`
-   - 密码：`lvmtest123`
-4. 读取遥测（ESP32 AP 默认 IP `192.168.4.1`）：
+1. Unplug the board from the Mac and connect it to the target host's USB-C port (the board is powered by 5V from that port).
+2. The car head unit should enumerate a 128 MiB USB Mass Storage device.
+3. Connect the Mac to Wi-Fi:
+   - SSID: `lvm-gadget`
+   - Password: `lvmtest123`
+4. Read telemetry (default ESP32 AP IP: `192.168.4.1`):
 
 ```bash
-curl -s http://192.168.4.1/          # 汇总 JSON
-curl -s http://192.168.4.1/events    # 逐条 READ/WRITE/START STOP 事件
-curl -s http://192.168.4.1/marker    # 标记扇区捕获内容（hex + ascii）
-curl -s http://192.168.4.1/reset     # 清空计数和事件
+curl -s http://192.168.4.1/          # summary JSON
+curl -s http://192.168.4.1/events    # individual READ/WRITE/START STOP events
+curl -s http://192.168.4.1/marker    # captured marker-sector contents (hex + ascii)
+curl -s http://192.168.4.1/reset     # clear counters and events
 ```
 
-如果 Mac 连上 AP 后没有外网，不影响本地访问；测完切回原 Wi-Fi 即可。
+If the Mac has no internet access after connecting to the AP, local access still works; switch back to the original Wi-Fi when testing is done.
 
-## 遥测字段说明
+## Telemetry fields
 
-`GET /`：
+`GET /`:
 
 ```json
 {
@@ -80,23 +80,23 @@ curl -s http://192.168.4.1/reset     # 清空计数和事件
 }
 ```
 
-- `read_sector0`：主机读过 LBA 0（payload/引导扇区）
-- `read_label`：读过 LBA 1（`LABELONE` LVM2 label → blkid 识别）
-- `read_mda`：读过 LBA 8..20（MDA/metadata → `pvscan` 真正解析）
-- `read_other`：读过 LBA ≥ 21
-- `marker`：LBA 131072 被写入过；`GET /marker` 查看内容
+- `read_sector0`: the host has read LBA 0 (payload/boot sector)
+- `read_label`: the host has read LBA 1 (`LABELONE` LVM2 label → recognized by blkid)
+- `read_mda`: the host has read LBA 8..20 (MDA/metadata → actually parsed by `pvscan`)
+- `read_other`: the host has read LBA ≥ 21
+- `marker`: LBA 131072 has been written; use `GET /marker` to view the contents
 
-## 判读
+## Interpretation
 
-| 现象 | 结论 |
+| Observation | Conclusion |
 |---|---|
-| 只有枚举/READ CAPACITY，`read_sector0=false` | 车机只枚举，没扫描块设备（udev 未触发 / 端口策略 / 车机未完全唤醒） |
-| `read_label=true`，`read_mda=false` | blkid 认出 `LVM2_member`，但 `69-dm-lvm.rules` 的 root `pvscan` 没执行 |
-| `read_mda=true`，`marker=false` | `pvscan` 跑了，exploit 没到 `exec_cmd`（udev/heap 偏移不匹配，或真机 lvm 版本不对/已修复） |
-| `marker=true` | 成功；`GET /marker` 能看到 `MARKER-7f3a9` / `uid=0(root)` 等回写内容 |
+| Only enumeration/READ CAPACITY; `read_sector0=false` | The car head unit enumerated the device but did not scan the block device (udev did not trigger / port policy / head unit not fully awake) |
+| `read_label=true`, `read_mda=false` | blkid recognized `LVM2_member`, but the root `pvscan` from `69-dm-lvm.rules` did not run |
+| `read_mda=true`, `marker=false` | `pvscan` ran, but the exploit did not reach `exec_cmd` (udev/heap offset mismatch, or the real device's LVM version is different or patched) |
+| `marker=true` | Success; `GET /marker` can show written-back content such as `MARKER-7f3a9` / `uid=0(root)` |
 
-## 备注
+## Notes
 
-- 单 USB 口限制：USB 被车机占用时无法用 USB 串口调试；如果确实想要有线调试，可把 GPIO1/2（SH1.0 端子的 TX/RX）接到 3.3V USB-TTL，在 sketch 里加一路 UART 输出。
-- 供电：板子直接从车机 USB-C 取 5V。若 Wi-Fi 发射导致掉电/重启，可改用 7–36V 端子供电（注意共地），或降低 Wi-Fi 发射功率。
-- `/tmp/usb_v2.img` 的 SHA-256 为 `02ba8f3e33fdff5d2ebce0928c9665ac224d7c248d04dd5bad6e0fb3f30916bd`；`usb_blob.h` 对应前 21 个扇区。
+- Single USB port limitation: while USB is occupied by the car head unit, USB serial debugging is unavailable. For wired debugging, connect GPIO1/2 (TX/RX on the SH1.0 connector) to a 3.3V USB-TTL adapter and add a UART output channel in the sketch.
+- Power: the board draws 5V directly from the car head unit's USB-C port. If Wi-Fi transmission causes power loss or a reboot, use the 7–36V terminal for power instead (ensure a common ground), or reduce Wi-Fi transmit power.
+- SHA-256 of `/tmp/usb_v2.img`: `02ba8f3e33fdff5d2ebce0928c9665ac224d7c248d04dd5bad6e0fb3f30916bd`; `usb_blob.h` corresponds to the first 21 sectors.
